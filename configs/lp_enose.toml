@@ -1,0 +1,51 @@
+# Default configuration: binary fresh/toilet model deployable to LP-enose.
+# Dataset: output of `odorclf parse-logs` (or `odorclf demo-data`).
+
+target_column = "label"
+# Exact LP-enose feature order (BME690_NUM_FEATURES = 6). Do not reorder.
+feature_columns = [
+    "gas_ratio_0",
+    "gas_ratio_1",
+    "gas_ratio_2",
+    "temperature_c_x100",
+    "humidity_rh_x100",
+    "pressure_pa",
+]
+random_seed = 42
+test_size = 0.2
+validation_size = 0.2
+cross_validation_folds = 5
+scaling_enabled = true
+missing_value_strategy = "median"
+drop_duplicates = true
+outlier_method = "iqr"
+outlier_threshold = 1.5
+model_selection_metric = "f1_macro"
+ranking_precision = 3
+search_iterations = 12
+n_jobs = -1
+learning_curve = true
+# First entry is the default deliverable: LP-enose model_params.h.
+export_format = ["lp_enose", "joblib", "pickle", "onnx"]
+# models = ["lp_rf", "random_forest"]   # optional subset; default = all available
+
+[output_directories]
+data_raw = "data/raw"
+data_processed = "data/processed"
+models = "models"
+exports = "exports"
+reports = "reports"
+
+[lp_enose]
+negative_class = "fresh"     # firmware label 0
+positive_class = "toilet"    # firmware label 1
+knn_max_examples = 16        # BME690_KNN_MAX_EXAMPLES
+knn_k = 3                    # BME690_KNN_K
+rf_max_trees = 5             # BME690_RF_MAX_TREES
+rf_max_nodes = 32            # BME690_RF_MAX_NODES
+range_lower_quantile = 0.0   # bme690_feature_range min = this training quantile ...
+range_upper_quantile = 1.0   # ... and max = this one
+range_margin = 0.05          # widen ranges by 5% of the span on each side
+firmware_source_dir = "third_party/lp_enose"  # or set $LP_ENOSE_DIR to a real checkout
+verify_with_compiler = true  # compile model_params.h with the firmware classify() and compare
+strict = true                # fail the export if the run is not LP-enose compatible

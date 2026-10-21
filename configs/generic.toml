@@ -1,0 +1,19 @@
+# Generic multiclass configuration (e.g. sensor_1..N + odor column).
+# LP-enose export is not possible for multiclass data, so it is not requested.
+
+target_column = "odor"
+# feature_columns omitted -> every numeric column except the target
+random_seed = 42
+test_size = 0.2
+validation_size = 0.2
+cross_validation_folds = 5
+scaling_enabled = true
+missing_value_strategy = "median"
+drop_duplicates = true
+model_selection_metric = "f1_macro"
+search_iterations = 10
+n_jobs = -1
+export_format = ["joblib", "pickle", "onnx"]
+
+[lp_enose]
+strict = false
