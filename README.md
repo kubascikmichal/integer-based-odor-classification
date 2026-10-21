@@ -51,6 +51,13 @@ It also works as a general integer-sensor classifier: any number of sensors, bin
 Parquet input. LP-enose export needs the firmware's six-feature, two-class layout. Every other output works for
 any dataset.
 
+The repository is organised as two worked examples:
+
+| example | dataset | config | notebooks | deliverable |
+|---|---|---|---|---|
+| **Binary** | fresh air vs toilet, 6 LP-enose features | `configs/lp_enose.toml` | `notebooks/binary/` | `model_params.h` for LP-enose, plus host artifacts |
+| **Multiclass** | Coffee / Alcohol / Citrus / Fresh, 4 sensors | `configs/generic.toml` | `notebooks/multiclass/` | joblib, pickle and ONNX (the firmware is binary only) |
+
 ## 2. Features
 
 - **Firmware-exact models.** `lp_centroid`, `lp_knn` and `lp_rf` predict through a NumPy port of the firmware's
@@ -83,8 +90,12 @@ any dataset.
 │   ├── processed/              # parsed datasets, preprocessing artifacts (git-ignored)
 │   └── README.md
 ├── notebooks/
-│   ├── 01_data_processing.ipynb        # CSV -> quality report, exploration, cleaning, split, preprocessor
-│   └── 02_train_evaluate_export.ipynb  # training, leaderboard, reports, LP-enose export, inference
+│   ├── binary/                 # fresh/toilet example, deployable to LP-enose
+│   │   ├── 01_data_processing.ipynb        # CSV -> quality report, exploration, cleaning, split, preprocessor
+│   │   └── 02_train_evaluate_export.ipynb  # training, reports, LP-enose header export, inference
+│   └── multiclass/             # 4-class odor example, host-only
+│       ├── 01_data_processing.ipynb        # missing values, duplicates, imputation, label encoding
+│       └── 02_train_evaluate_export.ipynb  # training, per-class reports, joblib/ONNX export, inference
 ├── src/                        # importable as the `odorclf` package
 │   ├── config.py               # TOML -> typed, validated Config
 │   ├── dataset.py              # CSV/Parquet loading, schema inference, stratified split
@@ -515,9 +526,12 @@ and call `load_model("<bundle>")`. For runtimes without Python, use `model/model
 ### Notebooks
 
 ```bash
-jupyter lab notebooks/                       # 01 processes the CSV, 02 trains/evaluates/exports
-python scripts/build_notebooks.py            # or regenerate and execute all of them headless
+jupyter lab notebooks/                       # binary/ or multiclass/: 01 processes the CSV, 02 trains/evaluates/exports
+python scripts/build_notebooks.py            # or regenerate and execute all four headless
 ```
+
+The notebooks write their runs, reports and bundles to per-example folders: `models/{binary,multiclass}/`,
+`reports/{binary,multiclass}/` and `exports/{binary,multiclass}/`.
 
 ## 12. Troubleshooting
 

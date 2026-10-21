@@ -7,7 +7,7 @@ Everything under `raw/` and `processed/` is git-ignored. Regenerate it, or drop 
 | `raw/lp_enose_logs/*.log` | LP-enose LOGGING-mode captures (`idf.py monitor` output) | you, or `odorclf demo-data` (synthetic) |
 | `processed/lp_enose_dataset.csv` | one row per cycle: `session, seq`, the 6 firmware features, `label` | `odorclf parse-logs` |
 | `raw/generic_odor_dataset.{csv,parquet}` | multiclass `sensor_1..4, odor` example with missing values and duplicates | `odorclf demo-data` (synthetic) |
-| `processed/preprocessing/` | preprocessor, metadata and train/validation/test CSVs | `notebooks/01_data_processing.ipynb` |
+| `processed/binary/`, `processed/multiclass/` | preprocessor, metadata and train/validation/test CSVs | `notebooks/{binary,multiclass}/01_data_processing.ipynb` |
 
 ## Capturing real LP-enose data
 
