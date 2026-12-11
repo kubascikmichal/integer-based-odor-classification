@@ -250,24 +250,35 @@ volatile uint32_t sample_seq;
 // the gas_range/gas_valid/heat_stab array fix above for the same issue.
 volatile uint32_t last_label;                       // 0 = fresh air, 1 = toilet
 volatile int32_t  last_features[BME690_NUM_FEATURES];
+volatile uint32_t last_valid;      // 1 if the last cycle had valid gas readings on every heater step
+volatile uint32_t invalid_cycles;  // number of cycles skipped because of invalid gas readings
+volatile uint32_t event_count;     // number of HP wake-ups (confirmed odor events)
+volatile uint32_t event_active;    // 1 between activation and release
 
 // Rolling "recent fresh air" baseline per heater step, in raw ohms. Only
 // updated on cycles classified as fresh air (see main()), so a sustained
 // toilet-smell event can't drag the baseline towards it.
-static int32_t baseline[BME690_NUM_HEATER_STEPS];
-static bool    baseline_initialized[BME690_NUM_HEATER_STEPS];
+// uint32_t like the gas resistance itself; all updates are done in 64 bits.
+static uint32_t baseline[BME690_NUM_HEATER_STEPS];
+static bool     baseline_initialized[BME690_NUM_HEATER_STEPS];
+// Event logic state. File-scope so it survives between LP-timer wake-ups.
+static uint8_t  positive_count;   // consecutive "toilet" decisions (activation)
+static uint8_t  negative_count;   // consecutive "fresh" decisions (release)
 
 // Clamp a raw feature into [min,max] and rescale to 0..1000 for CENTROID/KNN
 // distance comparisons (features have wildly different native scales -
 // pressure ~97500, gas ratio ~100 - so raw distance would just be pressure).
 static int32_t bme690_normalize(int feature_idx, int32_t raw)
 {
-    int32_t lo = bme690_feature_range[feature_idx].min;
-    int32_t hi = bme690_feature_range[feature_idx].max;
-    if (raw < lo) raw = lo;
-    if (raw > hi) raw = hi;
-    if (hi == lo) return 0;
-    return (int32_t)(((int64_t)(raw - lo) * 1000) / (hi - lo));
+    // All arithmetic in 64 bits: hi - lo can exceed INT32_MAX for extreme
+    // ranges. A degenerate range (hi <= lo) maps every value to 0.
+    int64_t lo = bme690_feature_range[feature_idx].min;
+    int64_t hi = bme690_feature_range[feature_idx].max;
+    int64_t x = raw;
+    if (hi <= lo) return 0;
+    if (x < lo) x = lo;
+    if (x > hi) x = hi;
+    return (int32_t)(((x - lo) * 1000) / (hi - lo));   // 0..1000
 }
 
 #if defined(BME690_CLASSIFIER_CENTROID)
@@ -500,6 +511,12 @@ void bmp690_read_data(volatile uint32_t *temperature, volatile uint32_t *humidit
         );
 
         if (ret != ESP_OK) {
+            // Don't leave the previous cycle's values in place: mark this step
+            // invalid so the cycle is skipped by the classifier and baseline.
+            gas_resistance_out[step] = 0;
+            gas_range_out[step] = 0;
+            gas_valid_out[step] = 0;
+            heat_stab_out[step] = 0;
             continue;
         }
 
@@ -540,74 +557,123 @@ void bmp690_read_data(volatile uint32_t *temperature, volatile uint32_t *humidit
     }
 }
 
-int main (void)
+static bool lp_initialized;   // set after the first run (LP-timer mode re-enters main())
+
+// One complete measurement cycle: scan, validity check, features, decision,
+// event logic and baseline update.
+static void lp_cycle(void)
 {
-    temperature = 0;
-    humidity = 0;
-    pressure = 0;
-    sample_seq = 0;
+    bmp690_read_data(&temperature, &humidity, &pressure, gas_resistance, gas_range, gas_valid, heat_stab);
+    sample_seq++;
+
+#if defined(BME690_MODE_PRODUCTION)
+    // A cycle is valid only if every heater step produced a stable, valid,
+    // non-zero gas resistance. Invalid cycles are skipped completely: they do
+    // not bootstrap or update the baseline, are not classified and do not
+    // change the activation/release counters.
+    bool valid = true;
     for (int i = 0; i < BME690_NUM_HEATER_STEPS; i++) {
-        gas_resistance[i] = 0;
-        gas_range[i] = 0;
-        gas_valid[i] = 0;
-        heat_stab[i] = 0;
+        if (!gas_valid[i] || !heat_stab[i] || gas_resistance[i] == 0) {
+            valid = false;
+        }
+    }
+    last_valid = valid ? 1 : 0;
+    if (!valid) {
+        invalid_cycles++;
+        return;
     }
 
-#if defined(BME690_MODE_PRODUCTION)
-    last_label = 0;
-    for (int i = 0; i < BME690_NUM_FEATURES; i++) last_features[i] = 0;
-    for (int i = 0; i < BME690_NUM_HEATER_STEPS; i++) baseline_initialized[i] = false;
-    uint8_t debounce_count = 0;
-    bool    armed = true; // fires once per fresh->toilet transition, re-arms once fresh air returns
-#endif
-
-    bme690_soft_reset();
-    bme690_read_calib();  // needed first: bme690_init() computes res_heat_x from calib data
-    bme690_init();
-
-    while (1) {
-        ulp_lp_core_delay_us(5000000);  // 5s cooldown between scans
-        bmp690_read_data(&temperature, &humidity, &pressure, gas_resistance, gas_range, gas_valid, heat_stab);
-        sample_seq++;
-
-#if defined(BME690_MODE_PRODUCTION)
-        int32_t features[BME690_NUM_FEATURES];
-        for (int i = 0; i < BME690_NUM_HEATER_STEPS; i++) {
-            if (!baseline_initialized[i]) {
-                // Bootstrap assumption: the very first reading is fresh air.
-                baseline[i] = (int32_t)gas_resistance[i];
-                baseline_initialized[i] = true;
-            }
-            // Percent of baseline *100 (100 = at baseline; VOCs typically lower
-            // resistance, so a toilet-smell reading should read below 100).
-            features[i] = (baseline[i] > 0)
-                ? (int32_t)(((int64_t)gas_resistance[i] * 100) / baseline[i])
-                : 100;
+    int32_t features[BME690_NUM_FEATURES];
+    for (int i = 0; i < BME690_NUM_HEATER_STEPS; i++) {
+        if (!baseline_initialized[i]) {
+            // Bootstrap assumption: the first valid reading is fresh air.
+            baseline[i] = gas_resistance[i];
+            baseline_initialized[i] = true;
         }
-        features[BME690_NUM_HEATER_STEPS + 0] = (int32_t)temperature; // °C *100
-        features[BME690_NUM_HEATER_STEPS + 1] = (int32_t)humidity;    // %RH *100
-        features[BME690_NUM_HEATER_STEPS + 2] = (int32_t)pressure;    // Pa
+        // Percent of baseline (100 = at baseline; VOCs typically lower the
+        // resistance, so an odor reads below 100). 64-bit intermediate:
+        // gas_resistance (< 2^32) * 100 < 2^39. The baseline is never 0 here,
+        // because it is bootstrapped from a non-zero valid reading and the EMA
+        // only moves it towards other non-zero valid readings.
+        int64_t ratio = ((int64_t)gas_resistance[i] * 100) / (int64_t)baseline[i];
+        features[i] = (int32_t)(ratio > BME690_GAS_RATIO_MAX ? BME690_GAS_RATIO_MAX : ratio);
+    }
+    features[BME690_NUM_HEATER_STEPS + 0] = (int32_t)temperature; // °C *100 (signed)
+    features[BME690_NUM_HEATER_STEPS + 1] = (int32_t)humidity;    // %RH *100, 0..10000
+    features[BME690_NUM_HEATER_STEPS + 2] = (int32_t)pressure;    // Pa, ~30000..110000
 
-        uint8_t label = classify(features);
-        last_label = label;
-        for (int i = 0; i < BME690_NUM_FEATURES; i++) last_features[i] = features[i];
+    uint8_t label = classify(features);
+    last_label = label;
+    for (int i = 0; i < BME690_NUM_FEATURES; i++) last_features[i] = features[i];
 
-        if (label == 1) { // toilet
-            if (debounce_count < 0xFF) debounce_count++;
-        } else { // fresh air: reset debounce, re-arm, and adapt the baseline
-            debounce_count = 0;
-            armed = true;
-            for (int i = 0; i < BME690_NUM_HEATER_STEPS; i++) {
-                baseline[i] += (int32_t)(((int64_t)gas_resistance[i] - baseline[i]) / BME690_BASELINE_EMA_DIVISOR);
-            }
-        }
-
-        if (armed && debounce_count >= BME690_DEBOUNCE_CYCLES) {
-            armed = false; // don't fire again until fresh air is seen
+    if (label == 1) { // toilet
+        negative_count = 0;
+        if (positive_count < 0xFF) positive_count++;
+        if (!event_active && positive_count >= BME690_DEBOUNCE_CYCLES) {
+            // Activation: wake the HP core once per event.
+            event_active = 1;
+            event_count++;
             ulp_lp_core_wakeup_main_processor();
         }
-#else
-        ulp_lp_core_wakeup_main_processor();
-#endif
+    } else { // fresh air
+        positive_count = 0;
+        if (negative_count < 0xFF) negative_count++;
+        if (event_active && negative_count >= BME690_RELEASE_CYCLES) {
+            event_active = 0;   // Release: re-arm after sustained clean air.
+        }
+        // Adapt the baseline only in the confirmed clean-air state, so the
+        // tail of an odor episode cannot become the new reference.
+        if (!event_active) {
+            for (int i = 0; i < BME690_NUM_HEATER_STEPS; i++) {
+                int64_t delta = (int64_t)gas_resistance[i] - (int64_t)baseline[i];
+                baseline[i] = (uint32_t)((int64_t)baseline[i] + delta / BME690_BASELINE_EMA_DIVISOR);
+            }
+        }
     }
+#else
+    ulp_lp_core_wakeup_main_processor();
+#endif
+}
+
+int main (void)
+{
+    if (!lp_initialized) {
+        temperature = 0;
+        humidity = 0;
+        pressure = 0;
+        sample_seq = 0;
+        for (int i = 0; i < BME690_NUM_HEATER_STEPS; i++) {
+            gas_resistance[i] = 0;
+            gas_range[i] = 0;
+            gas_valid[i] = 0;
+            heat_stab[i] = 0;
+        }
+#if defined(BME690_MODE_PRODUCTION)
+        last_label = 0;
+        last_valid = 0;
+        invalid_cycles = 0;
+        event_count = 0;
+        event_active = 0;
+        positive_count = 0;
+        negative_count = 0;
+        for (int i = 0; i < BME690_NUM_FEATURES; i++) last_features[i] = 0;
+        for (int i = 0; i < BME690_NUM_HEATER_STEPS; i++) baseline_initialized[i] = false;
+#endif
+        bme690_soft_reset();
+        bme690_read_calib();  // needed first: bme690_init() computes res_heat_x from calib data
+        bme690_init();
+        lp_initialized = true;
+    }
+
+#if defined(BME690_LP_TIMER_SLEEP)
+    // One scan per invocation; the LP timer wakes the LP core again after
+    // BME690_SCAN_COOLDOWN_US (configured by the HP core in init_lp_core()).
+    lp_cycle();
+    return 0;
+#else
+    while (1) {
+        ulp_lp_core_delay_us(BME690_SCAN_COOLDOWN_US);  // busy-wait cooldown between scans
+        lp_cycle();
+    }
+#endif
 }

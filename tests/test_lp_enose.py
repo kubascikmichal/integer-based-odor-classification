@@ -102,21 +102,32 @@ def test_sessions_split_on_boot_and_seq_reset() -> None:
 
 def test_firmware_feature_engineering_matches_lp_core() -> None:
     lines = [
-        raw_line(0, "fresh", (1000, 2000, 0)),  # bootstraps baselines; step 2 baseline = 0
-        raw_line(1, "toilet", (500, 1000, 400)),  # toilet: baseline frozen
-        raw_line(2, "fresh", (900, 2000, 800)),  # fresh: EMA update afterwards
-        raw_line(3, "fresh", (900, 2000, 800)),
+        raw_line(0, "fresh", (1000, 2000, 0)),  # invalid (0 ohm): skipped, does not bootstrap
+        raw_line(1, "fresh", (1000, 2000, 400)),  # first valid reading bootstraps the baselines
+        raw_line(2, "toilet", (500, 1000, 400)),  # toilet: baseline frozen
+        raw_line(3, "fresh", (900, 2000, 800)),  # fresh: EMA update afterwards
+        raw_line(4, "fresh", (900, 2000, 800)),
     ]
     feats = compute_firmware_features(parse_log_lines(lines))
+    assert feats["seq"].tolist() == [1, 2, 3, 4]
     assert feats[list(FEATURE_NAMES[:3])].values.tolist() == [
-        [100, 100, 100],  # first reading == baseline; zero baseline -> 100
+        [100, 100, 100],
         [50, 50, 100],
-        [90, 100, 100],
-        # baseline0 = 1000 + c_div(900 - 1000, 8) = 1000 - 12 = 988 -> 900*100/988 = 91
-        # baseline2 = 0 + 800/8 = 100 -> 800*100/100 = 800
-        [91, 100, 800],
+        [90, 100, 200],
+        # baseline0 = 1000 + c_div(900 - 1000, 8) = 988 -> 900*100/988 = 91
+        # baseline2 = 400 + c_div(800 - 400, 8) = 450 -> 800*100/450 = 177
+        [91, 100, 177],
     ]
     assert feats["pressure_pa"].tolist() == [100000] * 4
+    kept = compute_firmware_features(parse_log_lines(lines), keep_invalid=True)
+    assert kept["valid"].tolist() == [False, True, True, True, True]
+
+
+def test_gas_ratio_saturates() -> None:
+    from odorclf.lp_enose import GAS_RATIO_MAX, gas_ratio
+
+    assert gas_ratio(4_000_000_000, 1) == GAS_RATIO_MAX
+    assert gas_ratio(500, 1000) == 50
 
 
 @pytest.mark.parametrize(("mode", "expected"), [("none", 90), ("all", 94)])

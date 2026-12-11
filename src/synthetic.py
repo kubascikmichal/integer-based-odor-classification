@@ -31,6 +31,9 @@ from odorclf.utils import ensure_dir
 
 _BASE_RESISTANCE = (82_000.0, 31_000.0, 12_500.0)  # ohms per heater step in clean air
 _VOC_SENSITIVITY = (0.55, 1.25, 0.85)  # relative resistance drop per unit event intensity
+# Confounders (labelled "fresh"): a cleaning-spray-like VOC with a different
+# heater-step profile, and shower-like humidity bursts without VOC.
+_SPRAY_SENSITIVITY = (1.35, 0.45, 0.20)
 
 
 def _format_log_line(
@@ -67,8 +70,14 @@ def simulate_session(
     event_rate: float = 0.012,
     invalid_rate: float = 0.004,
     label_lag: int = 2,
+    confounder_rate: float = 0.0,
 ) -> list[str]:
-    """Simulate one power-on session and return its log lines (with boot banner)."""
+    """Simulate one power-on session and return its log lines (with boot banner).
+
+    ``confounder_rate`` (per cycle, default 0) adds non-target events that stay
+    labelled "fresh": spray-like VOC bursts and shower-like humidity bursts.
+    With the default of 0 the random stream is identical to earlier versions.
+    """
     base = np.array(_BASE_RESISTANCE) * rng.uniform(0.75, 1.3, size=NUM_HEATER_STEPS)
     temp = rng.uniform(2050, 2550)
     hum = rng.uniform(3600, 5600)
@@ -82,7 +91,21 @@ def simulate_session(
     lines = ["I (312) main_task: Calling app_main()", "Hello ESP32-C6 from lp_enose (LOGGING mode)",
              "LP core loaded with firmware and running successfully", "LP I2C initialized successfully"]  # fmt: skip
     event_hum = 0.0
+    conf_left = 0
+    conf_kind = ""
+    conf_peak = 0.0
+    conf_int = 0.0
     for seq in range(cycles):
+        if confounder_rate > 0:
+            if conf_left == 0 and event_left == 0 and rng.random() < confounder_rate:
+                conf_left = int(rng.integers(12, 60))
+                conf_kind = "spray" if rng.random() < 0.5 else "shower"
+                conf_peak = rng.uniform(0.2, 1.0)
+            if conf_left > 0:
+                conf_int = 0.7 * conf_int + 0.3 * conf_peak
+                conf_left -= 1
+            else:
+                conf_int *= 0.7
         if event_left == 0 and rng.random() < event_rate:
             event_left = int(rng.integers(18, 70))
             event_peak = rng.uniform(0.06, 1.1)
@@ -102,10 +125,14 @@ def simulate_session(
 
         temp = float(np.clip(temp + rng.normal(0, 4) + (2.0 if event_left else -0.5), 1900, 2900))
         hum = float(np.clip(hum + rng.normal(0, 12) + (0.02 * event_hum if event_left else -3), 2500, 8000))
+        if confounder_rate > 0 and conf_kind == "shower" and conf_left > 0:
+            hum = float(np.clip(hum + 120.0 * conf_peak, 2500, 9500))
         press = float(np.clip(press + rng.normal(0, 6), 98_000, 104_000))
         drift += rng.normal(0, 0.0015, size=NUM_HEATER_STEPS)
         humidity_factor = 1.0 - 0.0035 * (hum - 4500) / 100
         resistance = base * np.exp(drift) * humidity_factor / (1.0 + np.array(_VOC_SENSITIVITY) * intensity)
+        if confounder_rate > 0 and conf_kind == "spray":
+            resistance = resistance / (1.0 + np.array(_SPRAY_SENSITIVITY) * conf_int)
         resistance *= rng.lognormal(0.0, 0.025, size=NUM_HEATER_STEPS)
 
         gas = [int(round(r / 100.0)) * 100 for r in resistance]

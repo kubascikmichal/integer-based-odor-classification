@@ -549,3 +549,21 @@ The notebooks write their runs, reports and bundles to per-example folders: `mod
 | `BundleIntegrityError` | Bundle files were modified after export. Re-export, or pass `verify_integrity=False` only if you trust the change. |
 | Device fires too often or never | Check the session baseline: the LP core assumes the first reading after boot is fresh air. Boot it in clean air, or collect training data that includes post-boot transients. |
 | Learning curve missing | It is skipped when a class is too small for the CV folds (see the log), or disabled with `learning_curve = false`. |
+
+## Closed-loop evaluation
+
+Training features gate the clean-air baseline by the recorded label; on the
+device the LP core gates it by its own prediction and wakes the HP core through
+activation/release hysteresis. `odorclf.closed_loop` replays raw captures
+through an exact port of the firmware's `lp_cycle()` and reports event-level
+sensitivity, precision, false alarms per hour of clean air, duplicate wake-ups
+and latency:
+
+```bash
+python scripts/closed_loop_eval.py --logs data/raw/lp_enose_logs   # real captures, split by session
+python scripts/closed_loop_eval.py --repeats 5                     # synthetic sessions with confounders
+```
+
+## License
+
+MIT (see `LICENSE`).

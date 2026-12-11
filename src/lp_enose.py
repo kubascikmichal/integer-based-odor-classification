@@ -61,9 +61,11 @@ NUM_HEATER_STEPS = 3  # BME690_NUM_HEATER_STEPS
 NUM_FEATURES = NUM_HEATER_STEPS + 3  # BME690_NUM_FEATURES
 HEATER_TARGETS_C = (200, 300, 400)  # bme690_heater_target_c
 BASELINE_EMA_DIVISOR = 8  # BME690_BASELINE_EMA_DIVISOR
-DEBOUNCE_CYCLES = 3  # BME690_DEBOUNCE_CYCLES
+DEBOUNCE_CYCLES = 3  # BME690_DEBOUNCE_CYCLES (activation threshold)
+RELEASE_CYCLES = 3  # BME690_RELEASE_CYCLES (release threshold)
+GAS_RATIO_MAX = 10_000  # BME690_GAS_RATIO_MAX (saturation of the gas features)
+SCAN_PERIOD_S = 5.75  # BME690_SCAN_COOLDOWN_US + 3 x 250 ms scan
 NORMALIZED_SCALE = 1000  # bme690_normalize() output range 0..1000
-BASELINE_DEFAULT_RATIO = 100  # feature value when the baseline is 0
 
 #: Feature vector order used by the firmware: gas_resistance[0..2] relative to
 #: the rolling fresh-air baseline, then temperature, humidity and pressure.
@@ -154,9 +156,9 @@ def normalize_features(features: np.ndarray, mins: np.ndarray, maxs: np.ndarray)
     hi = np.asarray(maxs, dtype=np.int64)
     clamped = np.minimum(np.maximum(x, lo), hi)
     span = hi - lo
-    safe_span = np.where(span == 0, 1, span)
+    safe_span = np.where(span <= 0, 1, span)  # degenerate range (hi <= lo) -> 0, as in the firmware
     scaled = ((clamped - lo) * NORMALIZED_SCALE) // safe_span  # operands are >= 0: floor == trunc
-    return np.where(span == 0, 0, scaled)
+    return np.where(span <= 0, 0, scaled)
 
 
 # ---------------------------------------------------------------------------
@@ -270,35 +272,56 @@ def parse_log_file(path: str | Path) -> pd.DataFrame:
         return parse_log_lines(fh, session_prefix=p.stem)
 
 
+def cycle_is_valid(row: Any) -> bool:
+    """Firmware validity rule: every heater step valid, stable and non-zero."""
+    return all(
+        int(row[f"gas{i}_valid"]) == 1 and int(row[f"gas{i}_stab"]) == 1 and int(row[f"gas{i}_ohm"]) > 0
+        for i in range(NUM_HEATER_STEPS)
+    )
+
+
+def gas_ratio(gas: int, baseline: int) -> int:
+    """``gas * 100 / baseline`` as on the LP core: 64-bit, truncating, saturated."""
+    return min(c_div(gas * 100, baseline), GAS_RATIO_MAX)
+
+
 def compute_firmware_features(
     raw: pd.DataFrame,
     negative_class: str = "fresh",
     baseline_update: str = "label",
+    keep_invalid: bool = False,
 ) -> pd.DataFrame:
     """Reproduce the LP core's PRODUCTION-mode feature vector for every cycle.
 
-    Mirrors ``main()`` in ``main/lp_core/main.c``:
+    Mirrors ``lp_cycle()`` in ``main/lp_core/main.c``:
 
-    * the first reading of a session bootstraps each heater step's baseline,
-    * ``feature[i] = gas_resistance[i] * 100 / baseline[i]`` (or 100 when the
-      baseline is 0), using truncating integer division,
-    * after classification, cycles judged "fresh" update the baseline with
+    * a cycle is *valid* only if every heater step reports ``valid=1``,
+      ``stab=1`` and a non-zero resistance; invalid cycles are skipped - they
+      neither bootstrap nor update the baseline and are not classified,
+    * the first valid reading of a session bootstraps each heater step's
+      baseline,
+    * ``feature[i] = min(gas[i] * 100 / baseline[i], GAS_RATIO_MAX)`` with
+      truncating 64-bit integer division (the baseline is never zero),
+    * cycles judged "fresh" update the baseline with
       ``baseline += (gas - baseline) / BME690_BASELINE_EMA_DIVISOR``.
 
-    On the device the EMA update is gated by the *predicted* label; for training
-    data we gate it by the recorded switch label (``baseline_update="label"``),
-    which is what a well-performing deployed model converges to. Use
-    ``baseline_update="all"`` to update on every cycle or ``"none"`` to freeze
-    the bootstrap baseline.
+    On the device the EMA update is gated by the *predicted* label and by the
+    event state (see :mod:`odorclf.closed_loop`, which reproduces that). For
+    training data the update is gated by the recorded switch label
+    (``baseline_update="label"``); ``"all"`` updates on every valid cycle and
+    ``"none"`` freezes the bootstrap baseline.
 
     Args:
         raw: Frame from :func:`parse_log_lines`, rows in acquisition order.
         negative_class: Label string meaning "fresh air".
         baseline_update: ``"label"``, ``"all"`` or ``"none"``.
+        keep_invalid: Keep invalid cycles in the output (feature columns set to
+            the previous valid values or 100, plus a ``valid`` column). Default
+            ``False`` drops them, as the firmware never classifies them.
 
     Returns:
         DataFrame with ``session``, ``seq``, the :data:`FEATURE_NAMES` columns
-        and ``label``.
+        and ``label`` (and ``valid`` when ``keep_invalid``).
     """
     if baseline_update not in ("label", "all", "none"):
         raise ValueError("baseline_update must be 'label', 'all' or 'none'")
@@ -308,20 +331,27 @@ def compute_firmware_features(
 
     gas_cols = [f"gas{i}_ohm" for i in range(NUM_HEATER_STEPS)]
     out_rows: list[list[int]] = []
+    valid_flags: list[bool] = []
     for _, session_frame in raw.groupby("session", sort=False):
         baseline = [0] * NUM_HEATER_STEPS
-        initialized = [False] * NUM_HEATER_STEPS
+        initialized = False
+        last = [100] * NUM_HEATER_STEPS
         gas_matrix = session_frame[gas_cols].to_numpy(dtype=np.int64)
         labels = session_frame["label"].astype(str).to_numpy()
+        records = session_frame.to_dict("records")
         for row_idx in range(len(session_frame)):
+            valid = cycle_is_valid(records[row_idx])
+            valid_flags.append(valid)
+            if not valid:
+                out_rows.append(list(last))
+                continue
             gas = [int(v) for v in gas_matrix[row_idx]]
-            ratios: list[int] = []
-            for i in range(NUM_HEATER_STEPS):
-                if not initialized[i]:
-                    baseline[i] = gas[i]
-                    initialized[i] = True
-                ratios.append(c_div(gas[i] * 100, baseline[i]) if baseline[i] > 0 else BASELINE_DEFAULT_RATIO)
+            if not initialized:
+                baseline = list(gas)
+                initialized = True
+            ratios = [gas_ratio(gas[i], baseline[i]) for i in range(NUM_HEATER_STEPS)]
             out_rows.append(ratios)
+            last = ratios
             is_fresh = labels[row_idx] == negative_class
             if baseline_update == "all" or (baseline_update == "label" and is_fresh):
                 for i in range(NUM_HEATER_STEPS):
@@ -339,7 +369,10 @@ def compute_firmware_features(
             "label": raw["label"].astype(str),
         }
     )
-    return result.reset_index(drop=True)
+    if keep_invalid:
+        result["valid"] = valid_flags
+        return result.reset_index(drop=True)
+    return result[np.asarray(valid_flags, dtype=bool)].reset_index(drop=True)
 
 
 def logs_to_dataset(

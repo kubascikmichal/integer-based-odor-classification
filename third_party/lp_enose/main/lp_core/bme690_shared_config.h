@@ -39,9 +39,31 @@
 // Consecutive "toilet" classifications required before waking the HP core.
 #define BME690_DEBOUNCE_CYCLES 3
 
+// Consecutive "fresh" classifications required to end an event and re-arm the
+// trigger (release hysteresis). Together with BME690_DEBOUNCE_CYCLES this gives
+// separate activation and release thresholds, so a single clean scan in the
+// middle of an odor episode does not cause a second wake-up.
+#define BME690_RELEASE_CYCLES 3
+
 // EMA divisor for the rolling fresh-air baseline (bigger = slower to adapt).
-// Baseline only updates on cycles classified as fresh air.
+// The baseline only updates on valid cycles classified as fresh air while no
+// event is active (see main/lp_core/main.c).
 #define BME690_BASELINE_EMA_DIVISOR 8
+
+// Upper limit of the baseline-relative gas feature (percent of baseline).
+// gas * 100 / baseline is computed in 64 bits and saturated to this value, so a
+// baseline far below the current resistance cannot overflow the int32 feature.
+#define BME690_GAS_RATIO_MAX 10000
+
+// ---- Scan timing --------------------------------------------------------
+// Pause between gas scans. Each scan itself takes 3 x 250 ms, so the cycle
+// period is about BME690_SCAN_COOLDOWN_US + 0.75 s.
+#define BME690_SCAN_COOLDOWN_US 5000000
+
+// Uncomment to let the LP core halt between scans and be woken by the LP timer
+// after BME690_SCAN_COOLDOWN_US, instead of busy-waiting with
+// ulp_lp_core_delay_us(). Same timing, less LP-core activity.
+// #define BME690_LP_TIMER_SLEEP
 
 // ---- LOGGING-mode label switch ------------------------------------------
 // TODO: change this if GPIO10 isn't free on your wiring. Must not be

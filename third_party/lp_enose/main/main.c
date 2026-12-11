@@ -18,7 +18,13 @@ void init_lp_core(void)
     /* Set LP core wakeup source as the HP CPU */
     ulp_lp_core_cfg_t cfg = {
         .wakeup_source = ULP_LP_CORE_WAKEUP_SOURCE_LP_TIMER,
+#if defined(BME690_LP_TIMER_SLEEP)
+        // The LP core runs one scan per wake-up and halts in between.
+        .lp_timer_sleep_duration_us = BME690_SCAN_COOLDOWN_US,
+#else
+        // main() never returns in busy-wait mode; the value is not used.
         .lp_timer_sleep_duration_us = 10000,
+#endif
     };
 
     /* Load LP core firmware */
@@ -115,7 +121,8 @@ void app_main(void)
     } else {
         // The LP core only wakes us after BME690_DEBOUNCE_CYCLES consecutive
         // "toilet" classifications, so reaching here IS the detection event.
-        printf("Toilet smell detected (label=%" PRIu32 ")\n", ulp_last_label);
+        printf("Toilet smell detected (label=%" PRIu32 ", event=%" PRIu32 ", invalid cycles=%" PRIu32 ")\n",
+               ulp_last_label, ulp_event_count, ulp_invalid_cycles);
         print_gas_scan();
         printf("\n  features:");
         for (int i = 0; i < BME690_NUM_FEATURES; i++) {
